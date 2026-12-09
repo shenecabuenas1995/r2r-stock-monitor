@@ -1,0 +1,5 @@
+config.json
+monitor.log
+last_email.html
+launchd.*.log
+__pycache__/

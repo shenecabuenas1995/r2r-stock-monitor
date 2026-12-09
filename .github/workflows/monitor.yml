@@ -1,0 +1,59 @@
+name: R2R stock check
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"   # every 10 minutes (GitHub may start it a few minutes late)
+  workflow_dispatch:         # lets you run it by hand from the Actions tab
+    inputs:
+      test_email:
+        description: "Only send a test email"
+        type: boolean
+        default: false
+
+concurrency:
+  group: r2r-monitor
+  cancel-in-progress: false
+
+permissions:
+  contents: write            # only used by the keep-alive step below
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      # Last known stock levels are kept in GitHub's cache between runs.
+      # If there is no cache yet, the state.json committed in the repo is used as the starting point.
+      - name: Load last stock levels
+        uses: actions/cache/restore@v4
+        with:
+          path: state.json
+          key: r2r-state-${{ github.run_id }}
+          restore-keys: r2r-state-
+
+      - name: Check R2R and email changes
+        env:
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          RECIPIENTS: ${{ secrets.RECIPIENTS }}
+        run: python3 r2r_monitor.py ${{ inputs.test_email && '--test-email' || '' }}
+
+      - name: Save stock levels
+        uses: actions/cache/save@v4
+        with:
+          path: state.json
+          key: r2r-state-${{ github.run_id }}
+
+      # GitHub pauses scheduled jobs in repos with no commits for 60 days.
+      # This adds an empty commit every ~50 days so the checks never stop.
+      - name: Keep schedule alive
+        run: |
+          last=$(git log -1 --format=%ct); now=$(date +%s)
+          if [ $((now - last)) -gt 4320000 ]; then
+            git config user.name "r2r-monitor-bot"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit --allow-empty -m "keep-alive"
+            git push
+          fi
