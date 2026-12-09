@@ -22,16 +22,24 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       # Last known stock levels are kept in GitHub's cache between runs.
       # If there is no cache yet, the state.json committed in the repo is used as the starting point.
       - name: Load last stock levels
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         with:
           path: state.json
           key: r2r-state-${{ github.run_id }}
           restore-keys: r2r-state-
+
+      # Remembers whether R2R is currently blocking checks, so you get one email, not one per run.
+      - name: Load monitor status
+        uses: actions/cache/restore@v5
+        with:
+          path: status.json
+          key: r2r-status-${{ github.run_id }}
+          restore-keys: r2r-status-
 
       - name: Check R2R and email changes
         env:
@@ -41,10 +49,17 @@ jobs:
         run: python3 r2r_monitor.py ${{ inputs.test_email && '--test-email' || '' }}
 
       - name: Save stock levels
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v5
         with:
           path: state.json
           key: r2r-state-${{ github.run_id }}
+
+      - name: Save monitor status
+        if: hashFiles('status.json') != ''
+        uses: actions/cache/save@v5
+        with:
+          path: status.json
+          key: r2r-status-${{ github.run_id }}
 
       # GitHub pauses scheduled jobs in repos with no commits for 60 days.
       # This adds an empty commit every ~50 days so the checks never stop.

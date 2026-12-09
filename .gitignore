@@ -3,3 +3,4 @@ monitor.log
 last_email.html
 launchd.*.log
 __pycache__/
+status.json

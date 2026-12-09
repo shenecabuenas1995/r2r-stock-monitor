@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """R2R Fulfilment stock monitor.
 
-Checks every product on https://r2rfulfilment.com/ and emails a summary when:
+Checks every product on https://shop.r2rfulfilment.com/ and emails a summary when:
   * a new pair is added to the site
   * a pair that was fully sold out comes back in stock (restock)
   * a sold-out size becomes available again
@@ -27,10 +27,11 @@ from datetime import datetime
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 
-BASE = "https://r2rfulfilment.com"
+BASE = "https://shop.r2rfulfilment.com"  # moved from r2rfulfilment.com in Dec 2026
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(HERE, "config.json")
 STATE_PATH = os.path.join(HERE, "state.json")
+STATUS_PATH = os.path.join(HERE, "status.json")  # remembers if the site is blocking us
 LOG_PATH = os.path.join(HERE, "monitor.log")
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36"
 DELAY = float(os.environ.get("R2R_DELAY", "0.3"))  # pause before each product page request
@@ -44,20 +45,71 @@ def log(msg):
         f.write(line + "\n")
 
 
-def fetch(url, tries=5):
+class Blocked(RuntimeError):
+    """The site answered with a bot check or keeps rate-limiting us."""
+
+
+def fetch(url, tries=3):
+    last_code = None
     for attempt in range(tries):
         req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept-Language": "en-GB"})
         try:
             with urllib.request.urlopen(req, timeout=30) as r:
                 return r.read().decode("utf-8", "replace")
         except urllib.error.HTTPError as e:
+            last_code = e.code
             if e.code == 404:
                 return None
+            if e.code == 403 and e.headers.get("cf-mitigated") == "challenge":
+                # Bot check ("Verifying your connection"). Retrying won't help, so stop here.
+                raise Blocked(f"bot check on {url}")
             wait = 15 * (attempt + 1) if e.code == 429 else 5 * (attempt + 1)
         except Exception:
+            last_code = None
             wait = 5 * (attempt + 1)
-        time.sleep(wait)
+        if attempt < tries - 1:
+            time.sleep(wait)
+    if last_code == 429:
+        raise Blocked(f"rate-limited on {url}")
     raise RuntimeError(f"Failed to fetch {url}")
+
+
+def load_status():
+    try:
+        return json.load(open(STATUS_PATH))
+    except (OSError, ValueError):
+        return {}
+
+
+def handle_blocked(reason):
+    """The site is blocking automated checks. Email once when it starts, then stay quiet (job stays green)."""
+    status = load_status()
+    log(f"BLOCKED {reason} - skipping this check")
+    if not status.get("blocked_since"):
+        status["blocked_since"] = f"{datetime.now():%d %b %Y, %H:%M}"
+        try:
+            send_email(
+                "R2R Stock Monitor: paused - site is blocking automated checks",
+                f"<p>R2R Fulfilment is showing a bot check ({html.escape(reason)}), so stock can't be read right now.</p>"
+                "<p>The monitor keeps trying every run and will email you once when checks work again. "
+                "You won't get a failure email every run.</p>",
+                f"R2R is blocking automated checks ({reason}). The monitor keeps trying and will email once it works again.",
+            )
+        except Exception as e:
+            log(f"WARN could not send blocked notice: {e}")
+    json.dump(status, open(STATUS_PATH, "w"))
+
+
+def clear_blocked():
+    status = load_status()
+    if status.get("blocked_since"):
+        try:
+            send_email("R2R Stock Monitor: back to normal",
+                       f"<p>Stock checks are working again (they were blocked since {html.escape(status['blocked_since'])}).</p>",
+                       f"Stock checks are working again (blocked since {status['blocked_since']}).")
+        except Exception as e:
+            log(f"WARN could not send recovery notice: {e}")
+    json.dump({}, open(STATUS_PATH, "w"))
 
 
 def list_product_handles():
@@ -65,7 +117,7 @@ def list_product_handles():
     index = fetch(f"{BASE}/sitemap.xml") or ""
     for sm in re.findall(r"<loc>([^<]*sitemap_products[^<]*)</loc>", index):
         xml = fetch(html.unescape(sm)) or ""
-        handles.update(re.findall(r"<loc>https://r2rfulfilment\.com/products/([^<?#/]+)</loc>", xml))
+        handles.update(re.findall(r"<loc>https://(?:shop\.)?r2rfulfilment\.com/products/([^<?#/]+)</loc>", xml))
     # Also walk the "all" collection, in case the sitemap lags behind a brand-new product.
     for page in range(1, 31):
         s = fetch(f"{BASE}/collections/all?page={page}") or ""
@@ -211,9 +263,14 @@ def main():
         return
 
     old = json.load(open(STATE_PATH)) if os.path.exists(STATE_PATH) else None
-    handles = list_product_handles()
+    try:
+        handles = list_product_handles()
+    except Blocked as e:
+        handle_blocked(str(e))
+        return
     new = {}
     failed = 0
+    blocked = None
 
     def read_one(h):
         time.sleep(DELAY)
@@ -228,9 +285,23 @@ def main():
                 h, p = fut.result()
                 if p:
                     new[h] = p
-            except Exception as e:
+            except Blocked as e:
+                if blocked is None:  # stop asking for more pages once the site pushes back
+                    blocked = str(e)
+                    for f in futures:
+                        f.cancel()
+            except Exception as e:  # includes cancelled futures
                 failed += 1
-                log(f"WARN {e}")
+                if blocked is None:
+                    log(f"WARN {e}")
+
+    if blocked and not new:
+        handle_blocked(blocked)
+        return
+    if blocked:
+        log(f"WARN {blocked} - only {len(new)} of {len(handles)} products read")
+    elif not dry:
+        clear_blocked()
 
     if not new:
         log("ERROR no products read - site down or layout changed; state left unchanged")

@@ -1,7 +1,7 @@
 # R2R Stock Monitor
 
 Runs on GitHub every 10 minutes, so your laptop can be closed, asleep or off.
-Each run checks every product on https://r2rfulfilment.com/ and emails you when it sees:
+Each run checks every product on https://shop.r2rfulfilment.com/ and emails you when it sees:
 
 - **NEW PAIR**: a product added to the site
 - **RESTOCK**: a pair that was completely sold out is back in stock
