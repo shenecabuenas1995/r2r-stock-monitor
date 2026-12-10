@@ -42,8 +42,21 @@ write) and never expires. It is stored only in cron-job.org, never in this proje
 
 - **Is the timer working?** In cron-job.org, the job's **History** should show successful runs
   (GitHub answers `204`), and GitHub's Actions tab shows runs marked *workflow_dispatch*.
-- **If it shows 401 or 403:** the key was deleted or expired. Make a new key with the same
-  settings and paste it into the job's Authorization header after `Bearer `.
+- **If it shows 401 Unauthorized:** GitHub didn't accept the key. Open the job → Edit →
+  Advanced and check the Authorization value reads `Bearer github_pat_...` (one space, all on
+  one line). On 2026-12-10 the first run failed with 401 because only `Bearer` had been saved
+  and the key itself was never pasted. If the key was deleted or has expired, make a new one
+  with the same settings and paste it in after `Bearer `.
+- **If it shows 403:** the key is missing the Actions: Read and write permission for this project.
+- **Verified working 2026-12-10:** the 12:50 PM timer run started a GitHub check, which read all 105
+  products from shop.r2rfulfilment.com, and a test email arrived.
+
+## Security check (2026-12-10)
+
+Before and after going public, the public project and every public run log were scanned. No
+Gmail address, Google app password or GitHub key was found anywhere. Secret values show as `***`
+in the logs, and commits use GitHub's no-reply address. Re-check after any change by searching
+the code for your email and `github_pat_` before pushing.
 
 ## Notes
 
