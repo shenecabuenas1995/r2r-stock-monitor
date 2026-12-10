@@ -2,8 +2,8 @@ name: R2R stock check
 
 on:
   schedule:
-    - cron: "*/10 * * * *"   # every 10 minutes (GitHub may start it a few minutes late)
-  workflow_dispatch:         # lets you run it by hand from the Actions tab
+    - cron: "7 * * * *"      # hourly backup; the 10-minute checks are started by cron-job.org
+  workflow_dispatch:         # used by cron-job.org every 10 min, and by hand from the Actions tab
     inputs:
       test_email:
         description: "Only send a test email"
