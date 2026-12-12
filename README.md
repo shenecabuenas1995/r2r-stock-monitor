@@ -3,7 +3,14 @@
 Runs on GitHub every 10 minutes, so your laptop can be closed, asleep or off.
 The 10-minute timing comes from a free timer at cron-job.org that tells GitHub to start a check;
 GitHub's own hourly schedule is a backup (GitHub delays its own schedules when busy).
-Each run checks every product on https://shop.r2rfulfilment.com/ and emails you when it sees:
+> **Status, 12 Dec 2026: only new-pair alerts are working.** Around 1 AM (PH) on 10 Dec, R2R started
+> showing sizes and stock only to logged-in trade customers. Restock, size and quantity alerts are
+> off until R2R makes stock public again or gives approved access (stock feed or API). New pairs are
+> still spotted from R2R's public sitemap, without sizes or stock. From 10 to 12 Dec the monitor
+> wrongly read hidden stock as 0 and reported "No changes"; it now recognises hidden stock and keeps
+> the last real numbers (from 9 Dec).
+
+When stock is public, each run checks every product on https://shop.r2rfulfilment.com/ and emails you when it sees:
 
 - **NEW PAIR**: a product added to the site
 - **RESTOCK**: a pair that was completely sold out is back in stock
@@ -48,8 +55,8 @@ write) and never expires. It is stored only in cron-job.org, never in this proje
   and the key itself was never pasted. If the key was deleted or has expired, make a new one
   with the same settings and paste it in after `Bearer `.
 - **If it shows 403:** the key is missing the Actions: Read and write permission for this project.
-- **Verified working 2026-12-10:** the 12:50 PM timer run started a GitHub check, which read all 105
-  products from shop.r2rfulfilment.com, and a test email arrived.
+- **Timer verified 2026-12-10:** the 12:50 PM timer run started a GitHub check, and a test email
+  arrived. (Stock was already hidden by then, so that check did not read real stock.)
 
 ## Security check (2026-12-10)
 
@@ -66,6 +73,10 @@ the code for your email and `github_pat_` before pushing.
 - If you delete the Google app password used for this, emails stop. To use a new one, run this
   in Terminal and paste the new code:
   `gh secret set SMTP_PASSWORD -R shenecabuenas1995/r2r-stock-monitor`
-- If R2R redesigns its site, the check fails with `ERROR no products read` and GitHub emails you.
+- If R2R limits the checks (429), the monitor waits as long as R2R asks. You only get a "paused" email
+  if it lasts more than an hour, and one more when checks get through again.
+- "ASIC Gel-1130 White Storm Cloud" and "ASICS Gel-1130 White Storm Cloud" are two separate R2R
+  listings with their own sizes and stock. They are tracked separately.
+- If R2R's product list can't be read at all, the check fails and GitHub emails you.
 - `install.sh` is the old laptop-only version. It's not needed now, and running it would make
   you get every alert twice.

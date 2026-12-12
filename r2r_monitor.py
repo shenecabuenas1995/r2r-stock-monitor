@@ -7,6 +7,10 @@ Checks every product on https://shop.r2rfulfilment.com/ and emails a summary whe
   * a sold-out size becomes available again
   * the stock quantity of a size goes up
 
+Since 10 Dec 2026 R2R only shows stock to logged-in trade customers. While that is the case the
+monitor does not try to get around it: it only compares R2R's public sitemap to spot new pairs,
+keeps the last real stock numbers untouched, and goes back to full checks if stock is public again.
+
 Usage:
   r2r_monitor.py              run one check (first run only saves a baseline)
   r2r_monitor.py --dry-run    run a check, write the email to last_email.html, send nothing
@@ -22,7 +26,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from datetime import datetime
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -34,8 +38,9 @@ STATE_PATH = os.path.join(HERE, "state.json")
 STATUS_PATH = os.path.join(HERE, "status.json")  # remembers if the site is blocking us
 LOG_PATH = os.path.join(HERE, "monitor.log")
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36"
-DELAY = float(os.environ.get("R2R_DELAY", "0.3"))  # pause before each product page request
-WORKERS = int(os.environ.get("R2R_WORKERS", "4"))  # product pages fetched at the same time
+DELAY = float(os.environ.get("R2R_DELAY", "1"))  # pause before each product page request
+WORKERS = int(os.environ.get("R2R_WORKERS", "2"))  # product pages fetched at the same time
+BLOCK_NOTICE_AFTER = 3600  # only email about blocking once it has lasted this many seconds
 
 
 def log(msg):
@@ -47,6 +52,10 @@ def log(msg):
 
 class Blocked(RuntimeError):
     """The site answered with a bot check or keeps rate-limiting us."""
+
+
+class StockHidden(RuntimeError):
+    """The product page loaded but shows no stock numbers (login needed, or the layout changed)."""
 
 
 def fetch(url, tries=3):
@@ -63,7 +72,10 @@ def fetch(url, tries=3):
             if e.code == 403 and e.headers.get("cf-mitigated") == "challenge":
                 # Bot check ("Verifying your connection"). Retrying won't help, so stop here.
                 raise Blocked(f"bot check on {url}")
-            wait = 15 * (attempt + 1) if e.code == 429 else 5 * (attempt + 1)
+            wait = 5 * (attempt + 1)
+            if e.code == 429:  # wait as long as the site asks us to
+                retry_after = e.headers.get("retry-after") or ""
+                wait = min(int(retry_after), 120) + 5 if retry_after.isdigit() else 65
         except Exception:
             last_code = None
             wait = 5 * (attempt + 1)
@@ -81,51 +93,68 @@ def load_status():
         return {}
 
 
+def save_status(status):
+    json.dump(status, open(STATUS_PATH, "w"))
+
+
 def handle_blocked(reason):
-    """The site is blocking automated checks. Email once when it starts, then stay quiet (job stays green)."""
+    """The site is limiting us. Short blocks clear up by themselves, so only email if it lasts."""
     status = load_status()
     log(f"BLOCKED {reason} - skipping this check")
-    if not status.get("blocked_since"):
-        status["blocked_since"] = f"{datetime.now():%d %b %Y, %H:%M}"
-        try:
-            send_email(
-                "R2R Stock Monitor: paused - site is blocking automated checks",
-                f"<p>R2R Fulfilment is showing a bot check ({html.escape(reason)}), so stock can't be read right now.</p>"
-                "<p>The monitor keeps trying every run and will email you once when checks work again. "
-                "You won't get a failure email every run.</p>",
-                f"R2R is blocking automated checks ({reason}). The monitor keeps trying and will email once it works again.",
-            )
-        except Exception as e:
-            log(f"WARN could not send blocked notice: {e}")
-    json.dump(status, open(STATUS_PATH, "w"))
+    status.setdefault("blocked_at", time.time())
+    if time.time() - status["blocked_at"] >= BLOCK_NOTICE_AFTER and not status.get("blocked_notice"):
+        send_email(
+            "R2R Stock Monitor: paused - R2R is limiting checks",
+            f"<p>R2R has been refusing checks for over an hour ({html.escape(reason)}).</p>"
+            "<p>The monitor keeps trying and will email you once when checks work again.</p>",
+            f"R2R has been refusing checks for over an hour ({reason}). You'll get one email when checks work again.",
+        )
+        status["blocked_notice"] = True
+    save_status(status)
 
 
 def clear_blocked():
     status = load_status()
-    if status.get("blocked_since"):
-        try:
-            send_email("R2R Stock Monitor: back to normal",
-                       f"<p>Stock checks are working again (they were blocked since {html.escape(status['blocked_since'])}).</p>",
-                       f"Stock checks are working again (blocked since {status['blocked_since']}).")
-        except Exception as e:
-            log(f"WARN could not send recovery notice: {e}")
-    json.dump({}, open(STATUS_PATH, "w"))
+    if status.get("blocked_notice"):
+        send_email("R2R Stock Monitor: checks are getting through again",
+                   "<p>R2R is answering checks again.</p>", "R2R is answering checks again.")
+    status.pop("blocked_at", None)
+    status.pop("blocked_notice", None)
+    save_status(status)
+
+
+def set_stock_hidden(hidden):
+    """Email once when R2R hides its stock numbers and once when they are readable again."""
+    status = load_status()
+    if hidden and not status.get("stock_hidden"):
+        send_email(
+            "R2R Stock Monitor: R2R now hides stock behind a login",
+            "<p>R2R only shows sizes and stock to logged-in trade customers now, so <b>restock, size and "
+            "quantity alerts are off</b>.</p><p>You'll still get an email when a new pair is added to the "
+            "site, without sizes or stock. Full alerts restart by themselves if the stock becomes readable again.</p>",
+            "R2R only shows stock to logged-in trade customers now, so restock, size and quantity alerts are off. "
+            "You'll still get an email when a new pair is added (without sizes or stock).",
+        )
+    elif not hidden and status.get("stock_hidden"):
+        send_email("R2R Stock Monitor: full stock alerts are back",
+                   "<p>R2R's stock numbers are readable again, so all alerts are back on.</p>",
+                   "R2R's stock numbers are readable again, so all alerts are back on.")
+    status["stock_hidden"] = hidden
+    save_status(status)
 
 
 def list_product_handles():
-    handles = set()
+    """{handle: product name} from R2R's public sitemap."""
+    handles = {}
     index = fetch(f"{BASE}/sitemap.xml") or ""
     for sm in re.findall(r"<loc>([^<]*sitemap_products[^<]*)</loc>", index):
         xml = fetch(html.unescape(sm)) or ""
-        handles.update(re.findall(r"<loc>https://(?:shop\.)?r2rfulfilment\.com/products/([^<?#/]+)</loc>", xml))
-    # Also walk the "all" collection, in case the sitemap lags behind a brand-new product.
-    for page in range(1, 31):
-        s = fetch(f"{BASE}/collections/all?page={page}") or ""
-        handles |= set(re.findall(r'href="/(?:collections/[^/"]+/)?products/([^"#?/]+)', s))
-        if f"page={page + 1}" not in s:
-            break
-        time.sleep(DELAY)
-    return sorted(handles)
+        for entry in re.findall(r"<url>(.*?)</url>", xml, re.S):
+            m = re.search(r"<loc>https://(?:shop\.)?r2rfulfilment\.com/products/([^<?#/]+)</loc>", entry)
+            if m:
+                t = re.search(r"<image:title>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</image:title>", entry, re.S)
+                handles[m.group(1)] = html.unescape(t.group(1)).strip() if t else m.group(1).replace("-", " ").title()
+    return handles
 
 
 def parse_product(handle, s):
@@ -134,6 +163,8 @@ def parse_product(handle, s):
         return None
     meta = json.loads(m.group(1)).get("product") or {}
     stock = {int(k): int(v) for k, v in re.findall(r"variantStock\[(\d+)\]\s*=\s*(-?\d+)", s)}
+    if meta.get("variants") and not stock:
+        raise StockHidden(handle)  # never treat "can't see the stock" as "sold out"
     tm = re.search(r'<meta property="og:title" content="([^"]*)"', s)
     title = html.unescape(tm.group(1)) if tm else handle
     sizes = {}
@@ -237,6 +268,22 @@ def load_config():
     return cfg
 
 
+def alert_new_pairs(old, handles, dry):
+    """Stock is hidden: report only pairs that are new in the public sitemap. Returns the state to save."""
+    added = [h for h in sorted(handles) if h not in old]
+    if added:
+        subject = f"R2R stock alert: {len(added)} new pair{'s' if len(added) > 1 else ''} (stock hidden)"
+        rows = "".join(f"<li><a href='{BASE}/products/{h}'>{html.escape(handles[h])}</a></li>" for h in added)
+        text = "\n".join(f"- {handles[h]}: {BASE}/products/{h}" for h in added)
+        note = "R2R only shows brand, sizes and stock after logging in, so please check those on the site."
+        if not dry:
+            send_email(subject, f"<h2>New on R2R</h2><ul>{rows}</ul><p>{note}</p>", f"New on R2R\n{text}\n\n{note}")
+        log(f"{'DRY RUN' if dry else 'Email sent'}: {subject}")
+    else:
+        log(f"STOCK HIDDEN (login needed) - no new pairs ({len(handles)} products listed)")
+    return {**old, **{h: {"title": handles[h], "brand": "", "url": f"{BASE}/products/{h}", "sizes": {}} for h in added}}
+
+
 def send_email(subject, html_body, text_body):
     cfg = load_config()
     pw = cfg["password"]
@@ -263,49 +310,71 @@ def main():
         return
 
     old = json.load(open(STATE_PATH)) if os.path.exists(STATE_PATH) else None
-    try:
-        handles = list_product_handles()
-    except Blocked as e:
-        handle_blocked(str(e))
-        return
-    new = {}
-    failed = 0
-    blocked = None
+    new, hidden, blocked = {}, False, None
 
     def read_one(h):
         time.sleep(DELAY)
         s = fetch(f"{BASE}/products/{h}")
-        return h, (parse_product(h, s) if s else None)
+        return parse_product(h, s) if s else None
 
-    # A few pages at once keeps each check short (GitHub bills per minute).
-    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
-        futures = [pool.submit(read_one, h) for h in handles]
-        for fut in futures:
+    try:
+        handles = list_product_handles()
+        if not handles:
+            log("ERROR no products listed - site down or layout changed; state left unchanged")
+            sys.exit(1)
+        # Try a few pages first. If none shows stock, don't request the other ~100.
+        for h in sorted(handles)[:3]:
             try:
-                h, p = fut.result()
+                p = read_one(h)
+            except StockHidden:
+                hidden = True
+                continue
+            if p:
+                new[h] = p
+                hidden = False
+                break
+    except Blocked as e:
+        if not dry:
+            handle_blocked(str(e))
+        return
+
+    if hidden:
+        if not dry:
+            clear_blocked()
+            set_stock_hidden(True)
+        state = alert_new_pairs(old or {}, handles, dry)
+        if not dry:
+            json.dump(state, open(STATE_PATH, "w"), indent=1)
+        return
+
+    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+        futures = {h: pool.submit(read_one, h) for h in handles if h not in new}
+        for h, fut in futures.items():
+            try:
+                p = fut.result()
                 if p:
                     new[h] = p
-            except Blocked as e:
-                if blocked is None:  # stop asking for more pages once the site pushes back
-                    blocked = str(e)
-                    for f in futures:
-                        f.cancel()
-            except Exception as e:  # includes cancelled futures
-                failed += 1
-                if blocked is None:
-                    log(f"WARN {e}")
+            except Blocked as e:  # stop asking for more pages once the site pushes back
+                blocked = blocked or str(e)
+                for f in futures.values():
+                    f.cancel()
+            except CancelledError:
+                pass
+            except Exception as e:
+                log(f"WARN {h}: {e!r}")
 
-    if blocked and not new:
-        handle_blocked(blocked)
-        return
+    if not new:
+        if blocked and not dry:
+            handle_blocked(blocked)
+            return
+        log("ERROR no products read - site down or layout changed; state left unchanged")
+        sys.exit(1)
     if blocked:
         log(f"WARN {blocked} - only {len(new)} of {len(handles)} products read")
     elif not dry:
         clear_blocked()
-
-    if not new:
-        log("ERROR no products read - site down or layout changed; state left unchanged")
-        sys.exit(1)
+    if not dry:
+        set_stock_hidden(False)
 
     if old is None:
         json.dump(new, open(STATE_PATH, "w"), indent=1)
@@ -313,11 +382,9 @@ def main():
         return
 
     events = detect_changes(old, new)
-    # Keep products we couldn't read this time (or that vanished) as sold out,
-    # so if they reappear later it counts as a restock rather than a new pair.
-    merged = {h: {**p, "sizes": {k: 0 for k in p["sizes"]}} for h, p in old.items() if h not in new}
-    if failed:  # don't zero out products that only failed to load this run
-        merged.update({h: old[h] for h in old if h not in new and h in handles})
+    # Listed but not read this time: keep the last known stock. No longer listed: treat as sold out,
+    # so if it reappears later it counts as a restock rather than a new pair.
+    merged = {h: p if h in handles else {**p, "sizes": {k: 0 for k in p["sizes"]}} for h, p in old.items()}
     merged.update(new)
 
     if events:
